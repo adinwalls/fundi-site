@@ -10,6 +10,8 @@
   "clients": ["fundimaintenance@outlook.com"],
   "alertFrom": "tickets@fundimaintenance.co.za",
   "telegramChat": "",
+  "autoUpdate": true,
+  "autoPublish": true,
   "webbrewMark": true,
   "theme": {
     "logo": "/logo-full.png",

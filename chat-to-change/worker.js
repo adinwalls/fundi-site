@@ -24,6 +24,9 @@ const ALL_WAITING = `<a href="https://${CLIENT.domain}/api/approvals">Everything
 const SIGNIN_PARAM = "signin"; // added to the address after clearing a stale login, so it happens only once
 const CLEAR_LOGIN = "CF_Authorization=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"; // Cloudflare Access's login cookie
 const ATTACH_BRANCH = "chat-to-change-attachments"; // screenshots sent with requests; never merged into main
+const MAX_CHAT_MESSAGE = 4000; // characters of one chat message the assistant reads (pasted promotions with terms are long)
+const MAX_ORIGINAL = 12000; // characters of the client's own words saved with a request
+const MAX_QUESTIONS = 2; // questions in a row the assistant may ask before the page shows a summary anyway
 const MAX_ARTICLE = 12000; // characters of article text
 // Where articles go. Older client.json files have no "articles" block, so every field has a default.
 const ARTICLES = {
@@ -41,6 +44,8 @@ Photos, specials and articles have their own buttons on this page ("Change a pho
 They can attach screenshots or pictures to a request. You can't see them, but they are sent along with it, so don't ask them to describe a picture they've attached; you may suggest a screenshot when it would make a request clearer.
 Be brief and warm, plain English, no jargon. Never claim the change is made; it is only being prepared.
 Act on a sensible reading of what they asked. Ask a question (one short question, ready false) only when something you need is truly missing: which page, the exact new wording, a price, hours or dates, or whether to remove or replace something. If they give a link to a page of the site, the page is known: don't ask which page.
+When they paste a long piece of text (a promotion, terms and conditions, a paragraph) as the answer to your question, that text is the wording to use: don't ask for it again. It is sent along with the request word for word, so in the summary just say "with the text they provided" instead of repeating it.
+Never ask the same question twice. If you have already asked a question and are still unsure, set ready true and say in the summary what you understood.
 Don't ask them to confirm what you understood: when ready is true, the page shows your summary with an "Approve" button, and they can approve it or tell you what to adjust. When they adjust it, give the whole updated summary again.
 Reply with only JSON: {"reply": "<what you say>", "ready": true or false, "page": "<one page name from the list>", "summary": "<one clear sentence (or two for two changes) describing every change they asked for, with the exact wording, prices or hours to use, and mentioning any attached pictures>"}.
 When ready is true, keep reply to one short sentence.`;
@@ -110,7 +115,15 @@ export default {
     } catch (err) {
       console.error(err);
       if (path === "/api/approvals" || path === "/api/review" || path === "/api/undo") return htmlPage("Something went wrong", `<p>${esc(err.message)}</p>`, 500);
-      return json({ error: "Something went wrong. Please try again in a minute." }, 500);
+      // Admins (WebBrew) see the real reason, so a setup problem such as an expired GitHub key is found at once.
+      const reason = /^GitHub .*: 401 /.test(err.message) ? "the GitHub key has run out or was refused"
+        : /^GitHub .*: 403 /.test(err.message) ? `the GitHub key isn't allowed to do this (it needs Contents, Issues and Pull requests set to "Read and write"). ${String(err.message).slice(0, 300)}`
+        : String(err.message).slice(0, 300);
+      // Something a person tried to send failed: tell WebBrew at once, with the reason, whoever was signed in.
+      if (request.method === "POST") {
+        await tellStaff(env, `⚠️ <b>${esc(CLIENT.name)}</b>: something went wrong for ${esc(viewer)} on <code>${esc(path)}</code>\n${esc(reason)}`);
+      }
+      return json({ error: admin ? `Something went wrong: ${reason}` : "Something went wrong. Please try again in a minute." }, 500);
     }
   },
 
@@ -122,7 +135,8 @@ export default {
     if (event.cron === MONTHLY_CRON) return void ctx.waitUntil(monthlySummary(env));
     const t = new Date(event.scheduledTime);
     const monthlyDue = t.getUTCDate() === 1 && t.getUTCHours() === 5 && t.getUTCMinutes() < 15;
-    ctx.waitUntil(Promise.all([announceReadyChanges(env), monthlyDue ? monthlySummary(env) : null]));
+    const daily = t.getUTCHours() === 6 && t.getUTCMinutes() < 15; // 08:00 South African time: at most one reminder a day
+    ctx.waitUntil(Promise.all([announceReadyChanges(env), monthlyDue ? monthlySummary(env) : null, autoUpdate(env, daily)]));
   },
 };
 
@@ -134,6 +148,7 @@ function page() {
     NAME: esc(CLIENT.name), EDITOR: esc(CLIENT.editor), DOMAIN: esc(CLIENT.domain), LOGO: esc(t.logo), FAVICON: esc(t.favicon), FONTS_URL: esc(t.fontsUrl),
     DISPLAY: t.display, BODY: t.body, BG: t.bg, LINE: t.line, MUTED: t.muted, ACCENT: t.accent, ACCENT_INK: t.accentInk, ACCENT_SOFT: t.accentSoft,
     WEBBREW: CLIENT.webbrewMark ? WEBBREW_MARK : "",
+    SEND_LABEL: CLIENT.autoPublish ? "Publish" : "Send for approval",
   };
   const html = PAGE.replace(/\{\{(\w+)\}\}/g, (m, k) => (k in fill ? fill[k] : m));
   return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
@@ -206,7 +221,7 @@ async function chat(request, env) {
   const turns = (Array.isArray(messages) ? messages : [])
     .slice(-12)
     .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
+    .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_CHAT_MESSAGE) }));
   if (!turns.length || turns[turns.length - 1].role !== "user") return json({ error: "Nothing to answer." }, 400);
 
   const out = await env.AI.run(MODEL, {
@@ -215,15 +230,41 @@ async function chat(request, env) {
     temperature: 0.3,
   });
   const parsed = parseJson(out.response);
+  const page = linkedPage(turns) || (parsed && PAGES.includes(parsed.page) ? parsed.page : "Not sure");
+  const ready = Boolean(parsed && typeof parsed.reply === "string" && parsed.ready && parsed.summary);
+  // The assistant can get stuck asking for the same thing again and again (it has happened with long pasted text).
+  // After MAX_QUESTIONS questions in a row the client gets a summary to approve anyway; their own words go with the
+  // request in full, so nothing is lost.
+  if (!ready && questionsInARow(turns) >= MAX_QUESTIONS) {
+    return json({
+      reply: "Thank you, I have what I need.",
+      ready: true,
+      page,
+      summary: String(parsed?.summary || "").trim() || fallbackSummary(turns),
+    });
+  }
   if (!parsed || typeof parsed.reply !== "string") {
     return json({ reply: String(out.response || "Sorry, could you say that another way?"), ready: false });
   }
-  return json({
-    reply: parsed.reply,
-    ready: Boolean(parsed.ready && parsed.summary),
-    page: linkedPage(turns) || (PAGES.includes(parsed.page) ? parsed.page : "Not sure"),
-    summary: String(parsed.summary || ""),
-  });
+  return json({ reply: parsed.reply, ready, page, summary: String(parsed.summary || "") });
+}
+
+// How many questions the assistant has asked since the conversation started or since its last summary. The page adds
+// "Summary: ..." to the assistant's turn whenever it showed one.
+function questionsInARow(turns) {
+  let n = 0;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].role !== "assistant") continue;
+    if (turns[i].content.includes("\nSummary: ")) break;
+    n++;
+  }
+  return n;
+}
+
+// A summary made from the client's own first message, for when the assistant gave none.
+function fallbackSummary(turns) {
+  const first = (turns.find((t) => t.role === "user")?.content || "").replace(/\s+/g, " ").trim();
+  return `${first.slice(0, 200)}${first.length > 200 ? "…" : ""} (Everything you wrote is sent with the request, word for word.)`;
 }
 
 // The last link to a page of this site that the client typed, as a path ("/meiryo-buy-1-get-1/"). Exact, so it wins over
@@ -243,7 +284,7 @@ async function createTicket(request, env, viewer) {
   const summary = clean(body.summary, 500);
   if (!summary) return json({ error: "Please describe the change first." }, 400);
   const page = PAGES.includes(body.page) || /^\/[^\s<>"]{0,200}$/.test(body.page || "") ? body.page : "Not sure";
-  const original = clean(body.original, 4000) || summary;
+  const original = clean(body.original, MAX_ORIGINAL) || summary;
   const images = (Array.isArray(body.images) ? body.images : []).slice(0, MAX_ATTACHMENTS).map(base64Only);
   // The page sends every picture as a JPEG it has already resized.
   if (images.some((b64) => !b64.startsWith("/9j/") || b64.length > MAX_PHOTO)) return json({ error: "One of the pictures couldn't be used. Please remove it and try again." }, 400);
@@ -368,7 +409,7 @@ async function newPhoto(request, env, viewer) {
     </tr></table>
     <p><b>Where:</b> ${esc(slot.label)}<br><b>Description for Google and screen readers:</b> ${esc(alt)}${note ? `<br><b>Note:</b> ${esc(note)}` : ""}</p>`,
     slot.page, images);
-  return json({ number: pr.number });
+  return json({ number: pr.number, published: pr.published });
 }
 
 // Replaces every reference to the old photo (including WordPress size variants like -980x653) in one HTML file,
@@ -447,7 +488,7 @@ async function newSpecial(request, env, viewer) {
       </div>
     </div>`,
     CLIENT.specials.page, image && body.thumb ? [{ cid: "after", base64: base64Only(body.thumb) }] : []);
-  return json({ number: pr.number });
+  return json({ number: pr.number, published: pr.published });
 }
 
 // ---------- API: new article ----------
@@ -509,7 +550,7 @@ async function newArticle(request, env, viewer) {
       ${paras.length > 2 ? `<p style="margin:0;color:${t.muted};font-size:13px">…and ${paras.length - 2} more paragraph${paras.length > 3 ? "s" : ""}${images.length > 1 ? `, ${images.length} pictures` : ""}.</p>` : ""}
     </div>`,
     url, pictures.filter((p) => p.thumb).map((p, i) => ({ cid: `pic${i + 1}`, base64: p.thumb, caption: `Picture ${i + 1}` })));
-  return json({ number: pr.number, url });
+  return json({ number: pr.number, url, published: pr.published });
 }
 
 // Returns { title, description, blocks: [{ type: "p" | "h2", text }], checked } where checked means the AI's layout kept
@@ -706,7 +747,41 @@ function previewUrl(branch, page) {
   return `https://${branch.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}-${CLIENT.previewHost}${page}`;
 }
 
+// With client.json "autoPublish": true, a photo, special or article from the page goes live at once: the pull request
+// is merged straight away and WebBrew is told afterwards, with an Undo button. Requests Claude prepares (chat) still
+// wait for approval. If the merge fails (for example it clashes with a newer change), it waits for approval as usual.
+async function publishNow(env, pr, viewer, title) {
+  const repo = `/repos/${CLIENT.repo}`;
+  const res = await githubFetch(env, `${repo}/pulls/${pr.number}/merge`, {
+    method: "PUT",
+    body: JSON.stringify({ merge_method: "squash", commit_title: `${title} (#${pr.number})`, commit_message: `Published straight away (autoPublish), sent by ${viewer}.` }),
+  });
+  if (!res.ok) {
+    console.error("automatic publish failed", res.status, await res.text());
+    return false;
+  }
+  await github(env, `${repo}/git/refs/heads/${pr.branch}`, { method: "DELETE" }).catch(() => {});
+  return true;
+}
+
 async function approvalEmail(env, pr, viewer, title, details, page, images) {
+  if (CLIENT.autoPublish && (await publishNow(env, pr, viewer, title))) {
+    pr.published = true;
+    await tellStaff(env, `🟢 <b>${esc(CLIENT.name)}</b>: published (#${pr.number})\n${esc(title)}\n<i>Sent by ${esc(viewer)}. It went live without approval because this site has autoPublish on.</i>`, {
+      buttons: [{ text: "See it", url: `https://${CLIENT.domain}${page}` }, { text: "Undo", url: `https://${CLIENT.domain}/api/undo` }],
+      images: images.map((img) => ({ base64: img.base64, caption: img.caption || (img.cid === "before" ? "Before" : "After") })),
+    });
+    await sendEmail(env, CLIENT.admins, {
+      subject: `Published: ${CLIENT.name}: ${title}`,
+      images,
+      html: emailHtml(`${esc(viewer)} published a change on ${esc(CLIENT.domain)}`, `
+        <p style="font-size:18px;margin:0 0 12px"><b>${esc(title)}</b></p>
+        ${details}
+        <p style="margin:18px 0 8px">It shows on <a href="https://${CLIENT.domain}${page}">the live page</a> in about a minute.</p>
+        <p style="margin:18px 0">${button(`https://${CLIENT.domain}/api/undo`, "Undo it", false)}</p>`),
+    }).catch((err) => console.error("published email failed", err));
+    return;
+  }
   const link = await reviewLink(env, pr.number);
   await tellStaff(env, `✅ <b>${esc(CLIENT.name)}</b>: ready to approve (#${pr.number})\n${esc(title)}\n<i>Sent by ${esc(viewer)}</i>\n${ALL_WAITING}`, {
     buttons: reviewButtons(link, previewUrl(pr.branch, page)),
@@ -876,6 +951,87 @@ async function undoAction(request, env, viewer) {
   });
   await github(env, `${repo}/git/refs/heads/main`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha }) });
   return htmlPage("Undone", `<p><b>${esc(last.title)}</b> has been undone. The site goes back in about a minute.</p>`);
+}
+
+// ---------- Automatic updates ----------
+// The master copy of chat-to-change lives in MASTER_REPO; what is on its main branch is the latest release. Every 15
+// minutes each site compares its own chat-to-change/VERSION with the master's VERSION. If the master is newer and has
+// the same major number (a major version means a site needs manual steps), the site copies the master's core/ files
+// into its own chat-to-change/ folder in one commit on main, which Cloudflare then deploys. client.json, specials.json,
+// articles.json and wrangler.jsonc are never touched. A site can opt out with "autoUpdate": false in client.json.
+// The master is read with the WebBrew hub's key, which covers every WebBrew repository (a site's own key may not).
+
+const MASTER_REPO = "adinwalls/webbrew-chat-to-change";
+const CORE_DIR = "chat-to-change";
+
+async function autoUpdate(env, daily) {
+  if (CLIENT.autoUpdate === false || !env.TELEGRAM_HUB) return;
+  try {
+    const masterHead = await masterGithub(env, `/repos/${MASTER_REPO}/commits/main`);
+    const latest = (await masterRaw(env, "VERSION", masterHead.sha)).trim();
+    const mine = await readFile(env, `${CORE_DIR}/VERSION`).then((v) => v.trim()).catch(() => "1.0.0");
+    if (compareVersions(latest, mine) <= 0) return;
+    if (latest.split(".")[0] !== mine.split(".")[0]) {
+      if (daily) await tellStaff(env, `🔧 <b>${esc(CLIENT.name)}</b> runs chat-to-change ${esc(mine)}. ${esc(latest)} is out but needs manual steps, so it wasn't installed automatically. Ask Claude to "update chat-to-change" on this site.`);
+      return;
+    }
+
+    // Copy every file in the master's core/ (at the commit read above, so all files are from one release).
+    const masterTree = await masterGithub(env, `/repos/${MASTER_REPO}/git/trees/${masterHead.commit.tree.sha}?recursive=1`);
+    const coreFiles = masterTree.tree.filter((f) => f.type === "blob" && f.path.startsWith("core/") && !f.path.slice(5).includes("/"));
+    if (!coreFiles.length) throw new Error("the master copy has no core/ files");
+    const repo = `/repos/${CLIENT.repo}`;
+    const files = await Promise.all(coreFiles.map(async (f) => {
+      const blob = await masterGithub(env, `/repos/${MASTER_REPO}/git/blobs/${f.sha}`);
+      return { path: `${CORE_DIR}/${f.path.slice(5)}`, content: blob.content.replace(/\s/g, ""), encoding: "base64" };
+    }));
+    files.push({ path: `${CORE_DIR}/VERSION`, content: `${latest}\n`, encoding: "utf-8" });
+
+    const head = await github(env, `${repo}/git/ref/heads/main`);
+    const base = await github(env, `${repo}/git/commits/${head.object.sha}`);
+    const tree = await Promise.all(files.map(async (f) => {
+      const blob = await github(env, `${repo}/git/blobs`, { method: "POST", body: JSON.stringify({ content: f.content, encoding: f.encoding }) });
+      return { path: f.path, mode: "100644", type: "blob", sha: blob.sha };
+    }));
+    const newTree = await github(env, `${repo}/git/trees`, { method: "POST", body: JSON.stringify({ base_tree: base.tree.sha, tree }) });
+    const commit = await github(env, `${repo}/git/commits`, {
+      method: "POST",
+      body: JSON.stringify({
+        message: `chat-to-change ${latest} (automatic update from ${mine})\n\nCopied from ${MASTER_REPO}@${masterHead.sha.slice(0, 7)}. See its CHANGELOG.md.`,
+        tree: newTree.sha,
+        parents: [head.object.sha],
+      }),
+    });
+    // Not forced: if main moved meanwhile, this fails and the next run tries again.
+    await github(env, `${repo}/git/refs/heads/main`, { method: "PATCH", body: JSON.stringify({ sha: commit.sha }) });
+    await tellStaff(env, `🔄 <b>${esc(CLIENT.name)}</b>: chat-to-change updated from ${esc(mine)} to ${esc(latest)}. Cloudflare is deploying it now.`);
+  } catch (err) {
+    console.error(`automatic update failed: ${err.message}`);
+    if (daily) await tellStaff(env, `⚠️ <b>${esc(CLIENT.name)}</b>: the automatic chat-to-change update failed.\n${esc(String(err.message).slice(0, 300))}`);
+  }
+}
+
+// Reads from the master repository always go through the hub, whose key covers every WebBrew repository.
+async function masterGithub(env, path, accept = "application/vnd.github+json") {
+  const res = await env.TELEGRAM_HUB.fetch(`https://hub/github${path}`, {
+    headers: { Accept: accept, "User-Agent": "webbrew-chat-to-change", "X-GitHub-Api-Version": "2022-11-28" },
+  });
+  if (!res.ok) throw new Error(`GitHub GET ${path}: ${res.status} ${(await res.text()).slice(0, 200)}`);
+  return accept.includes("raw") ? res.text() : res.json();
+}
+
+function masterRaw(env, file, ref) {
+  return masterGithub(env, `/repos/${MASTER_REPO}/contents/${file}?ref=${ref}`, "application/vnd.github.raw+json");
+}
+
+// 1 if a is newer than b, -1 if older, 0 if the same.
+function compareVersions(a, b) {
+  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return Math.sign(d);
+  }
+  return 0;
 }
 
 // ---------- Monthly summary ----------
@@ -1135,16 +1291,24 @@ async function sign(env, text) {
 // ---------- GitHub ----------
 
 // GitHub calls use the site's own GITHUB_TOKEN secret if it has one (older setups), otherwise the WebBrew hub's key.
-function githubFetch(env, path, init = {}, accept = "application/vnd.github+json") {
+// GitHub keys run out. If the site's own key is refused (401) and the site is connected to the hub, the hub's key is
+// used instead, so a client's request still goes through.
+async function githubFetch(env, path, init = {}, accept = "application/vnd.github+json") {
   const headers = {
     Accept: accept,
     "User-Agent": "webbrew-chat-to-change",
     "X-GitHub-Api-Version": "2022-11-28",
     ...(init.body ? { "Content-Type": "application/json" } : {}),
   };
-  if (env.GITHUB_TOKEN) return fetch(`https://api.github.com${path}`, { ...init, headers: { ...headers, Authorization: `Bearer ${env.GITHUB_TOKEN}` } });
-  if (env.TELEGRAM_HUB) return env.TELEGRAM_HUB.fetch(`https://hub/github${path}`, { ...init, headers });
-  return Promise.reject(new Error("No GitHub key: set GITHUB_TOKEN on the WebBrew hub"));
+  const viaHub = () => env.TELEGRAM_HUB.fetch(`https://hub/github${path}`, { ...init, headers });
+  if (env.GITHUB_TOKEN) {
+    const res = await fetch(`https://api.github.com${path}`, { ...init, headers: { ...headers, Authorization: `Bearer ${env.GITHUB_TOKEN}` } });
+    if (res.status !== 401 || !env.TELEGRAM_HUB) return res;
+    console.error("This site's own GITHUB_TOKEN was refused (expired?). Using the WebBrew hub's key. Delete or replace the site's GITHUB_TOKEN secret.");
+    return viaHub();
+  }
+  if (env.TELEGRAM_HUB) return viaHub();
+  throw new Error("No GitHub key: set GITHUB_TOKEN on the WebBrew hub");
 }
 
 async function github(env, path, init = {}) {
